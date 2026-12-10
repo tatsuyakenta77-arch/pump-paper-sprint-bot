@@ -12,10 +12,11 @@
 // stop-loss -8%, trailing stop armed at +15% with an 8% trail, no hard
 // take-profit below +300%, max hold 300 slots.
 // Sizing is capped by the harness rule (1% of real reserve per batch): we
-// spend at most 70% of that cap and at most 0.20 SOL, never below 0.03 SOL,
-// at most 5 open positions (the harness cap), one entry per coin per
-// 300 slots. A late-window probe mode guarantees the >=20-coin round-trip
-// guardrail if the main signal has been too quiet.
+// spend at most 90% of that cap and at most 0.25 SOL, never below 0.03 SOL,
+// at most 5 open positions (the harness cap), one entry per coin, and a
+// tight 250 bps buy-slippage cap rejects fills that chase a runaway price.
+// A late-window probe mode guarantees the >=20-coin round-trip guardrail if
+// the main signal has been too quiet.
 
 import { runBot, LAMPORTS_PER_SOL } from './vendor/makefun-bot.ts';
 import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
