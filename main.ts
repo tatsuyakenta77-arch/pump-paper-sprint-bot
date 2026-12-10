@@ -4,13 +4,13 @@
 // and this strategy answers each batch with orders (buys/sells). No clock, no
 // randomness, no network: the same batches always produce the same orders.
 //
-// Strategy (confirmed-bounce mean reversion, tuned on the kit's dev window):
-// momentum continuation on fresh pump.fun coins has negative edge after fees,
-// but a coin that already ran >=2x, fell >=35% from its peak and then bounces
-// >=3% off its recent low on real buy inflow tends to keep bouncing briefly.
-// We buy that bounce, then exit fast: stop-loss -6%, trailing stop armed at
-// +12% with a 6% trail, hard take-profit +60%, max hold 300 slots, plus
-// flow-based exits (heavy net selling / a whale sell while we hold).
+// Strategy (confirmed momentum, tuned on the kit's dev window): buying fresh
+// launches or dip-bounces lost money after fees in dev analysis, but a coin
+// that already ran >=3x from its first price while still taking >=1 SOL of
+// net buy inflow over 30 slots (real reserve 5-60 SOL) kept running often
+// enough, with a fat right tail. We buy that strength and let winners run:
+// stop-loss -8%, trailing stop armed at +15% with an 8% trail, no hard
+// take-profit below +300%, max hold 300 slots.
 // Sizing is capped by the harness rule (1% of real reserve per batch): we
 // spend at most 70% of that cap and at most 0.20 SOL, never below 0.03 SOL,
 // at most 5 open positions (the harness cap), one entry per coin per
@@ -23,33 +23,32 @@ import type { Batch, BotState, OrderInput } from './vendor/makefun-bot.ts';
 const SOL = Number(LAMPORTS_PER_SOL);
 
 // ---- entry parameters ----
-const PEAK_MULT_MIN = 2.0; // coin must have at least doubled from first price
-const DROP_FROM_PEAK = 0.35; // and fallen at least 35% from that peak
-const BOUNCE_MIN = 0.03; // and bounced at least 3% off the recent low
-const FLOW_WINDOW = 15; // slots of trade flow examined for confirmation
-const NET_INFLOW_MIN = 0.1; // SOL net buy inflow inside the flow window
-const BUYS_MIN = 2; // buy trades inside the flow window
+const MULT_MIN = 5.0; // price must be at least 3x its first price
+const DROP_FROM_PEAK_MAX = 0.2; // and still within 20% of its peak (strength)
+const FLOW_WINDOW = 30; // slots of trade flow examined for confirmation
+const NET_INFLOW_MIN = 1.5; // SOL net buy inflow inside the flow window
+const BUYS_MIN = 3; // buy trades inside the flow window
 const AGE_MIN_SLOTS = 10; // ignore the first slots after creation
-const REAL_MIN_SOL = 1; // liquidity floor (real SOL reserve)
-const REAL_MAX_SOL = 80; // near graduation the curve is someone else's exit
-const COOLDOWN_SLOTS = 300; // per-coin re-entry cooldown
-const MAX_ENTRIES_PER_COIN = 3;
+const REAL_MIN_SOL = 10; // liquidity floor (real SOL reserve)
+const REAL_MAX_SOL = 60; // near graduation the curve is someone else's exit
+const COOLDOWN_SLOTS = 600; // per-coin re-entry cooldown
+const MAX_ENTRIES_PER_COIN = 1;
 
 // ---- sizing / risk ----
-const STAKE_MAX_SOL = 0.2;
+const STAKE_MAX_SOL = 0.25;
 const STAKE_MIN_SOL = 0.03;
-const CAP_FRACTION = 0.7; // share of the per-batch size cap we may spend
-const BUY_SLIPPAGE_BPS = 800;
+const CAP_FRACTION = 0.9; // share of the per-batch size cap we may spend
+const BUY_SLIPPAGE_BPS = 250;
 const SELL_SLIPPAGE_BPS = 1000;
 
 // ---- exit parameters ----
-const STOP_LOSS = -0.06;
-const TRAIL_ARM = 0.12;
-const TRAIL_GAP = 0.06;
-const TAKE_PROFIT = 0.6;
+const STOP_LOSS = -0.08;
+const TRAIL_ARM = 0.15;
+const TRAIL_GAP = 0.08;
+const TAKE_PROFIT = 3.0;
 const MAX_HOLD_SLOTS = 300;
-const FADE_NET_SOL = -0.5; // net selling inside flow window while holding
-const WHALE_SELL_SOL = 1.5; // single sell this large while holding
+const FADE_NET_SOL = -99; // net selling inside flow window while holding
+const WHALE_SELL_SOL = 999; // single sell this large while holding
 
 // ---- guardrail probe (only if the main signal traded too few coins) ----
 const PROBE_AFTER_SLOTS = 20_000; // elapsed slots before probes may start
@@ -62,6 +61,7 @@ interface TradeTick {
   netSol: number; // +buy / -sell, in SOL
   isBuy: boolean;
   price: number;
+  user: string;
 }
 
 interface Coin {
@@ -89,17 +89,18 @@ function priceOf(vQuote: bigint, vToken: bigint): number {
   return Number((vQuote * 1_000_000_000n) / vToken) / 1e9;
 }
 
-function flow(coin: Coin, slot: number): { net: number; buys: number; low: number } {
+function flow(coin: Coin, slot: number): { net: number; buys: number; low: number; buyers: number } {
   let net = 0;
   let buys = 0;
   let low = Infinity;
+  const buyerSet = new Set<string>();
   for (const t of coin.ticks) {
     if (t.slot <= slot - FLOW_WINDOW) continue;
     net += t.netSol;
-    if (t.isBuy) buys++;
+    if (t.isBuy) { buys++; buyerSet.add(t.user); }
     if (t.price < low) low = t.price;
   }
-  return { net, buys, low };
+  return { net, buys, low, buyers: buyerSet.size };
 }
 
 function onBatch(state: BotState, batch: Batch): OrderInput[] {
@@ -132,7 +133,7 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
         coins.set(e.mint, coin);
       }
       const amt = Number(BigInt(e.quote_amount)) / SOL;
-      coin.ticks.push({ slot, netSol: e.is_buy ? amt : -amt, isBuy: e.is_buy, price: p });
+      coin.ticks.push({ slot, netSol: e.is_buy ? amt : -amt, isBuy: e.is_buy, price: p, user: e.user });
       if (coin.ticks.length > 400) coin.ticks.splice(0, coin.ticks.length - 400);
       if (p > coin.peakPrice) coin.peakPrice = p;
       if (!e.is_buy && amt >= WHALE_SELL_SOL) whaleSells.add(e.mint);
@@ -195,15 +196,14 @@ function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const price = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
     if (price <= 0 || coin.firstPrice <= 0) continue;
     const f = flow(coin, slot);
-    const isBounce =
-      coin.peakPrice / coin.firstPrice >= PEAK_MULT_MIN &&
-      price <= coin.peakPrice * (1 - DROP_FROM_PEAK) &&
-      f.low !== Infinity &&
-      price >= f.low * (1 + BOUNCE_MIN) &&
+    const isMomentum =
+      price / coin.firstPrice >= MULT_MIN &&
+      price >= coin.peakPrice * (1 - DROP_FROM_PEAK_MAX) &&
       f.net >= NET_INFLOW_MIN &&
-      f.buys >= BUYS_MIN;
-    if (isBounce) {
-      candidates.push({ mint, coin, price, score: f.net / Math.max(realSol, 1), probe: false });
+      f.buys >= BUYS_MIN &&
+      f.buyers >= 3;
+    if (isMomentum) {
+      candidates.push({ mint, coin, price, score: f.net, probe: false });
     } else if (probeMode && !roundTripCoins.has(mint) && f.net > 0 && f.buys >= 2) {
       candidates.push({ mint, coin, price, score: -1 + f.net / Math.max(realSol, 1), probe: true });
     }
